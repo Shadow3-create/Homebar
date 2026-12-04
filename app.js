@@ -1338,7 +1338,25 @@
 
   // ---------- Konto & Sync (Supabase) ----------
   const CFG = window.HB_CONFIG || {};
-  const cloudOn = !!(CFG.supabaseUrl && CFG.supabaseAnonKey);
+  // Häufige Tippfehler in config.js abfangen: Leerzeichen, fehlendes https://, Dashboard-Link statt API-URL, /rest/v1 am Ende
+  const normUrl = u => {
+    u = String(u || '').trim(); if (!u) return '';
+    const dash = u.match(/supabase\.com\/dashboard\/project\/([a-z0-9]+)/i);
+    if (dash) return `https://${dash[1]}.supabase.co`;
+    if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+    return u.replace(/\/(rest|auth)\/v1.*$/i, '').replace(/\/+$/, '');
+  };
+  const SB_URL = normUrl(CFG.supabaseUrl), SB_KEY = String(CFG.supabaseAnonKey || '').trim().replace(/\s+/g, '');
+  const cloudOn = !!(SB_URL && SB_KEY);
+  // Prüft, ob die Konfiguration offensichtlich falsch ist (gibt eine Erklärung zurück oder '')
+  function cfgProblem() {
+    try { new URL(SB_URL); } catch { return t('errCfgUrl'); }
+    if (/^sb_secret_/.test(SB_KEY)) return t('errCfgSecret');
+    if (/^eyJ/.test(SB_KEY)) {
+      try { const role = JSON.parse(atob(SB_KEY.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).role; if (role === 'service_role') return t('errCfgSecret'); } catch { }
+    } else if (!/^sb_publishable_/.test(SB_KEY)) return t('errCfgKey');
+    return '';
+  }
   const cloud = { client: null, user: null, pushT: 0, busy: false, applying: false, last: load('hb.cloud.t', 0), msg: '', mode: 'login', recovery: false };
   const acctDlg = $('#acct');
   const mine = () => {
@@ -1447,29 +1465,46 @@
         <label class="field"><span>${esc(t('email'))}</span><input id="acct-email" type="email" required autocomplete="email" inputmode="email" value="${esc(keepMail)}"></label>
         ${forgot ? '' : `<label class="field"><span>${esc(t('password'))}</span><input id="acct-pw" type="password" minlength="6" required autocomplete="${reg ? 'new-password' : 'current-password'}">${reg ? `<small>${esc(t('pwHint'))}</small>` : ''}</label>`}
         ${msg}
-        <button class="btn" type="submit" ${cloud.busy ? 'disabled' : ''}>${esc(forgot ? t('sendLink') : reg ? t('createAcct') : t('login'))}</button>
+        <button class="btn" type="submit" ${cloud.busy ? 'disabled' : ''}>${esc(cloud.busy ? t('pleaseWait') : forgot ? t('sendLink') : reg ? t('createAcct') : t('login'))}</button>
         <button type="button" class="btn-text" data-mode="${forgot ? 'login' : 'forgot'}">${esc(forgot ? t('backToLogin') : t('forgotPw'))}</button>
       </form>`;
+  }
+  let cloudInitP = null;
+  async function connectCloud() {
+    if (cloud.client) return cloud.client;
+    const prob = cfgProblem(); if (prob) throw { mine: prob };
+    if (!window.supabase?.createClient) {
+      try { await loadScript('vendor/supabase.js'); } catch { throw { mine: t('errCfgLib') }; }
+    }
+    if (!window.supabase?.createClient) throw { mine: t('errCfgLib') };
+    try {
+      cloud.client = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, detectSessionInUrl: true } });
+    } catch (err) { console.error('[Home Bar] Supabase', err); throw { mine: t('errCfgUrl') + (err?.message ? ' (' + err.message + ')' : '') }; }
+    cloud.client.auth.onAuthStateChange((ev, session) => {
+      const u = session?.user || null, changed = (u?.id || null) !== (cloud.user?.id || null);
+      cloud.user = u;
+      if (ev === 'PASSWORD_RECOVERY') { cloud.recovery = true; if (!acctDlg.open) acctDlg.showModal(); }
+      renderAcct();
+      if (changed && u) setTimeout(cloudPull, 0);
+    });
+    return cloud.client;
   }
   async function cloudInit() {
     renderAcctBtn();
     if (!cloudOn) return;
     try {
-      await loadScript('vendor/supabase.js');
-      cloud.client = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, { auth: { persistSession: true, detectSessionInUrl: true } });
-      cloud.client.auth.onAuthStateChange((ev, session) => {
-        const u = session?.user || null, changed = (u?.id || null) !== (cloud.user?.id || null);
-        cloud.user = u;
-        if (ev === 'PASSWORD_RECOVERY') { cloud.recovery = true; if (!acctDlg.open) acctDlg.showModal(); }
-        renderAcct();
-        if (changed && u) setTimeout(cloudPull, 0);
-      });
+      await connectCloud();
       const { data } = await cloud.client.auth.getSession();
       cloud.user = data.session?.user || null; renderAcct();
       if (cloud.user) cloudPull();
-    } catch { cloud.msg = t('syncErr'); renderAcctBtn(); }
+    } catch (err) {
+      console.error('[Home Bar] Konto-Verbindung', err);
+      cloud.initErr = err?.mine || t('errNet'); renderAcct();
+    }
   }
-  $('#acct-btn').addEventListener('click', () => { cloud.msg = ''; acctDlg.showModal(); renderAcct(); });
+  // Wartet höchstens ms Millisekunden, damit der Knopf nie "einfach nichts" tut
+  const withTimeout = (p, ms = 20000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej({ mine: t('errTimeout') }), ms))]);
+  $('#acct-btn').addEventListener('click', () => { cloud.msg = cloud.client ? '' : (cloud.initErr || ''); acctDlg.showModal(); renderAcct(); });
   acctDlg.addEventListener('click', async e => {
     if (e.target === acctDlg || e.target.closest('.close')) { acctDlg.close(); return; }
     const m = e.target.closest('[data-mode]'); if (m) { cloud.mode = m.dataset.mode; cloud.msg = ''; renderAcct(); return; }
@@ -1483,10 +1518,17 @@
   });
   acctDlg.addEventListener('submit', async e => {
     e.preventDefault();
-    const c = cloud.client; if (!c) return;
-    cloud.busy = true; cloud.msg = '';
+    if (cloud.busy) return;
+    const isPw = e.target.id === 'pw-form', newPw = $('#pw-new')?.value || '';
+    const email = ($('#acct-email')?.value || '').trim(), pw = $('#acct-pw')?.value || '';
+    cloud.busy = true; cloud.msg = ''; renderAcct();
+    if ($('#acct-pw')) $('#acct-pw').value = pw; if ($('#pw-new')) $('#pw-new').value = newPw;
     const errText = err => {
       const m = String(err?.message || '');
+      if (/fetch|network|load failed/i.test(m)) return t('errNet');
+      if (/invalid api key|no api key/i.test(m)) return t('errCfgKey');
+      if (/rate limit/i.test(m)) return t('errRate');
+      if (/signups? not allowed|signup.*disabled/i.test(m)) return t('errSignupOff');
       if (/invalid login/i.test(m)) return t('errLogin');
       if (/already registered|already exists/i.test(m)) return t('errExists');
       if (/not confirmed/i.test(m)) return t('errConfirm');
@@ -1494,26 +1536,26 @@
       return t('errGeneric') + (m ? ' (' + m + ')' : '');
     };
     try {
-      if (e.target.id === 'pw-form') {
-        const { error } = await c.auth.updateUser({ password: $('#pw-new').value }); if (error) throw error;
+      const c = await connectCloud();
+      if (isPw) {
+        const { error } = await withTimeout(c.auth.updateUser({ password: newPw })); if (error) throw error;
         cloud.recovery = false; toast(t('pwSaved'));
       } else {
-        const email = $('#acct-email').value.trim(), pw = $('#acct-pw')?.value || '';
         cloud.email = email;
         if (!/^\S+@\S+\.\S+$/.test(email)) throw { mine: t('errEmail') };
         if (cloud.mode === 'forgot') {
-          const { error } = await c.auth.resetPasswordForEmail(email, { redirectTo: baseURL() }); if (error) throw error;
+          const { error } = await withTimeout(c.auth.resetPasswordForEmail(email, { redirectTo: baseURL() })); if (error) throw error;
           cloud.msg = t('linkSent');
         } else if (cloud.mode === 'register') {
           if (pw.length < 6) throw { mine: t('pwHint') };
-          const { data, error } = await c.auth.signUp({ email, password: pw, options: { emailRedirectTo: baseURL() } }); if (error) throw error;
+          const { data, error } = await withTimeout(c.auth.signUp({ email, password: pw, options: { emailRedirectTo: baseURL() } })); if (error) throw error;
           if (!data.session) cloud.msg = t('checkMail', { e: email }); else { acctDlg.close(); toast(t('welcome')); }
         } else {
-          const { error } = await c.auth.signInWithPassword({ email, password: pw }); if (error) throw error;
+          const { error } = await withTimeout(c.auth.signInWithPassword({ email, password: pw })); if (error) throw error;
           acctDlg.close(); toast(t('welcome'));
         }
       }
-    } catch (err) { cloud.msg = err?.mine || errText(err); }
+    } catch (err) { if (!err?.mine) console.error('[Home Bar] Konto', err); cloud.msg = err?.mine || errText(err); }
     cloud.busy = false; renderAcct();
   });
 
